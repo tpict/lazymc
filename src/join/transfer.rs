@@ -17,9 +17,6 @@ use crate::types;
 
 use super::MethodResult;
 
-/// Minimum protocol version that supports the transfer packet (1.20.5).
-const MIN_PROTOCOL_TRANSFER: u32 = 766;
-
 /// Clientbound login success packet ID, login state.
 const PACKET_LOGIN_SUCCESS: u8 = 0x02;
 
@@ -29,8 +26,53 @@ const PACKET_LOGIN_ACKNOWLEDGED: u8 = 0x03;
 /// Keep alive packet ID, configuration state, both directions.
 const PACKET_CONFIG_KEEP_ALIVE: u8 = 0x04;
 
-/// Clientbound transfer packet ID, configuration state.
-const PACKET_CONFIG_TRANSFER: u8 = 0x0b;
+enum LoginField {
+    GameProfile,
+    StrictErrorHandling,
+    SessionUuid,
+    ConnectionOptions,
+}
+
+/// Version-dependent parts of the transfer handshake, in wire order.
+struct TransferSchema {
+    login_finished: &'static [LoginField],
+    transfer_id: u8,
+}
+
+impl TransferSchema {
+    fn for_protocol(protocol: u32) -> Option<Self> {
+        use LoginField::*;
+
+        Some(match protocol {
+            // 1.20.5–1.21.1
+            766..=767 => Self {
+                login_finished: &[GameProfile, StrictErrorHandling],
+                transfer_id: 0x0b,
+            },
+            // 1.21.2–26.1
+            768..=775 => Self {
+                login_finished: &[GameProfile],
+                transfer_id: 0x0b,
+            },
+            // 26.2
+            776 => Self {
+                login_finished: &[GameProfile, SessionUuid],
+                transfer_id: 0x0b,
+            },
+            // 26.3
+            777 => Self {
+                login_finished: &[GameProfile, SessionUuid],
+                transfer_id: 0x0c,
+            },
+            // 26.4 and later
+            778.. => Self {
+                login_finished: &[GameProfile, SessionUuid, ConnectionOptions],
+                transfer_id: 0x0c,
+            },
+            _ => return None,
+        })
+    }
+}
 
 /// Hold the client in the configuration state, then transfer it to the server.
 ///
@@ -55,14 +97,13 @@ pub async fn occupy(
 
     // Client must support the transfer packet
     let protocol = client_info.protocol().unwrap_or(0);
-    if protocol < MIN_PROTOCOL_TRANSFER {
+    let Some(schema) = TransferSchema::for_protocol(protocol) else {
         warn!(
             target: "lazymc",
-            "Client protocol {} is too old for transfer method, needs {} (1.20.5) or above",
-            protocol, MIN_PROTOCOL_TRANSFER,
+            "Client protocol {} does not support the transfer method", protocol,
         );
         return Ok(MethodResult::Continue(inbound));
-    }
+    };
 
     let username = match client_info.username.clone() {
         Some(username) => username,
@@ -75,7 +116,7 @@ pub async fn occupy(
     let (mut reader, mut writer) = inbound.split();
 
     // Send login success, moving the client towards the configuration state
-    let payload = encode_login_success(&username)?;
+    let payload = encode_login_success(&username, schema.login_finished)?;
     let packet = RawPacket::new(PACKET_LOGIN_SUCCESS, payload).encode_with_len(client)?;
     writer.write_all(&packet).await.map_err(|_| ())?;
     trace!(target: "lazymc", "Sent login success to client");
@@ -158,7 +199,7 @@ pub async fn occupy(
 
     let mut payload = encode_string(&host)?;
     payload.append(&mut types::encode_var_int(port as i32)?);
-    let packet = RawPacket::new(PACKET_CONFIG_TRANSFER, payload).encode_with_len(client)?;
+    let packet = RawPacket::new(schema.transfer_id, payload).encode_with_len(client)?;
     writer.write_all(&packet).await.map_err(|_| ())?;
 
     // Give the client a moment to act on it, then close
@@ -189,13 +230,20 @@ fn transfer_target(config: &Config) -> (String, u16) {
 }
 
 /// Encode a login success packet body for 1.20.5 and above.
-///
-/// Layout: UUID, username, property count, strict error handling flag.
-fn encode_login_success(username: &str) -> Result<Vec<u8>, ()> {
-    let mut data = uuid::offline_player_uuid(username).as_bytes().to_vec();
-    data.append(&mut encode_string(username)?);
-    data.append(&mut types::encode_var_int(0)?);
-    data.push(0x00);
+fn encode_login_success(username: &str, fields: &[LoginField]) -> Result<Vec<u8>, ()> {
+    let mut data = Vec::new();
+    for field in fields {
+        match field {
+            LoginField::GameProfile => {
+                data.extend_from_slice(uuid::offline_player_uuid(username).as_bytes());
+                data.append(&mut encode_string(username)?);
+                data.append(&mut types::encode_var_int(0)?); // No profile properties
+            }
+            LoginField::StrictErrorHandling => data.push(0x00),
+            LoginField::SessionUuid => data.extend_from_slice(&rand::random::<[u8; 16]>()),
+            LoginField::ConnectionOptions => data.push(0x00), // No encryption or compression
+        }
+    }
     Ok(data)
 }
 
